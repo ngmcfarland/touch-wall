@@ -17,7 +17,12 @@ TX_TURNAROUND_MARGIN_SECONDS = 0.001
 SOF = 0xA5
 EOF_MARKER = 0x5A
 POLL_COMMAND = 0x01
+RESET_BASELINE_COMMAND = 0x02
+STOP_READING_COMMAND = 0x03
 STATE_COMMAND = 0x81
+ACK_COMMAND = 0x82
+ACK_SUCCESS = 0x00
+ACK_FAILURE = 0x01
 
 PAYLOAD_SIZE = (SENSOR_COUNT + 1) // 2
 
@@ -75,6 +80,18 @@ def pack_values(values: list[int]) -> bytearray:
     return payload
 
 
+def send_frame(frame: bytearray) -> None:
+    rs485_direction.value = RS485_TX_ENABLE_LEVEL
+    try:
+        uart.write(frame)
+        time.sleep(
+            len(frame) * UART_BITS_PER_BYTE / UART_BAUDRATE
+            + TX_TURNAROUND_MARGIN_SECONDS
+        )
+    finally:
+        rs485_direction.value = not RS485_TX_ENABLE_LEVEL
+
+
 def send_state() -> None:
     """ Send the full state of all touch spots over the RS-485 bus. """
     global sequence_number
@@ -87,17 +104,22 @@ def send_state() -> None:
     frame.append(crc8(body))
     frame.append(EOF_MARKER)
 
-    rs485_direction.value = RS485_TX_ENABLE_LEVEL
-    uart.write(frame)
-    time.sleep(
-        len(frame) * UART_BITS_PER_BYTE / UART_BAUDRATE
-        + TX_TURNAROUND_MARGIN_SECONDS
-    )
-    rs485_direction.value = not RS485_TX_ENABLE_LEVEL
+    send_frame(frame)
     sequence_number = (sequence_number + 1) & 0xFF
 
 
+def send_ack(command: int, status: int) -> None:
+    """Acknowledge a command addressed to this node."""
+    body = bytearray((ACK_COMMAND, command, BOARD_ID, status))
+    frame = bytearray((SOF,))
+    frame.extend(body)
+    frame.append(crc8(body))
+    frame.append(EOF_MARKER)
+    send_frame(frame)
+
+
 request_buffer = bytearray()
+reading_enabled = True
 
 
 def handle_request_byte(value: int) -> None:
@@ -106,6 +128,7 @@ def handle_request_byte(value: int) -> None:
     Args:
         value: The latest int value from the RS-485 stream
     """
+    global reading_enabled
     global request_buffer
     request_buffer.append(value)
     while len(request_buffer) >= 4:
@@ -114,14 +137,42 @@ def handle_request_byte(value: int) -> None:
             continue
 
         request = request_buffer[:4]
-        if request[1] != POLL_COMMAND or request[3] != crc8(request[1:3]):
+        command = request[1]
+        if (
+            command
+            not in (POLL_COMMAND, RESET_BASELINE_COMMAND, STOP_READING_COMMAND)
+            or request[3] != crc8(request[1:3])
+        ):
             request_buffer = request_buffer[1:]
             continue
 
         # Slice the buffer to remove the processed 4-byte request
         request_buffer = request_buffer[4:]
-        if request[2] == BOARD_ID:
+        if request[2] != BOARD_ID:
+            continue
+
+        if command == POLL_COMMAND:
             send_state()
+        elif command == STOP_READING_COMMAND:
+            reading_enabled = False
+            sensor_values[:] = [0] * SENSOR_COUNT
+            send_ack(command, ACK_SUCCESS)
+        else:
+            reading_enabled = False
+            sensor_values[:] = [0] * SENSOR_COUNT
+            reset_succeeded = True
+            for touch_input in touch_inputs:
+                try:
+                    touch_input.reset()
+                except (OSError, RuntimeError) as error:
+                    print(f"MPR121 reset failed: {error}")
+                    reset_succeeded = False
+            if reset_succeeded:
+                reading_enabled = True
+            send_ack(
+                command,
+                ACK_SUCCESS if reset_succeeded else ACK_FAILURE,
+            )
 
 
 def service_uart() -> None:
@@ -134,6 +185,10 @@ def service_uart() -> None:
 
 def handle_loop() -> None:
     """ Loop through the channels and update each with new values while continuously checking for RS-485 messages. """
+    if not reading_enabled:
+        service_uart()
+        return
+
     for channel in range(SENSOR_COUNT):
         touch_input = touch_inputs[0] if channel < 12 else touch_inputs[1]
         # Read and update the normalized value from MPR121 board
@@ -143,6 +198,8 @@ def handle_loop() -> None:
         )
         # Check for RS-485 message
         service_uart()
+        if not reading_enabled:
+            break
 
 
 def main():
@@ -178,8 +235,9 @@ def main():
         timeout=0,
     )
 
-    # Request:  A5 01 board_id crc8(command, board_id)
+    # Requests: A5 command board_id crc8(command, board_id)
     # Response: A5 81 board_id sensor_count sequence payload... crc8(body) 5A
+    # Acknowledgement: A5 82 command board_id status crc8(body) 5A
     # The payload packs two values per byte, low nibble first. Sensors 0..11
     # are MPR121 A; sensors 12..23 are MPR121 B. Only the host polls; nodes
     # never transmit spontaneously, which prevents collisions on the RS-485 bus.

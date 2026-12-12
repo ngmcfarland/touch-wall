@@ -40,6 +40,25 @@ uv run python src/touch_wall/wall_touch_receiver.py
 
 The port can also be supplied directly with `--port`.
 
+## Controlling touch nodes
+
+The receiver can send one-shot commands instead of starting its polling loop.
+Stop the normal receiver first so it releases the serial port. Address one or
+more boards with `--board-id`, or target all 24 boards with `--all-boards`:
+
+```sh
+uv run python src/touch_wall/wall_touch_receiver.py --command stop --board-id 0
+uv run python src/touch_wall/wall_touch_receiver.py --command reset --board-id 0 --board-id 1
+uv run python src/touch_wall/wall_touch_receiver.py --command stop --all-boards
+```
+
+`stop` clears the node's cached sensor values and stops reading the MPR121s;
+the Pico remains powered, responds to polls with zero values, and continues to
+listen for commands. `reset` resets both MPR121s and resumes reading after the
+reset succeeds. Each node acknowledges a command with its board ID and a
+success/failure status. The receiver reports missing acknowledgements or
+failures and exits with a non-zero status if any target fails.
+
 ## Configuring the CircuitPython node
 
 The node reads `BOARD_ID`, `SENSOR_COUNT`, and `MAX_TOUCH_DELTA` from the

@@ -37,6 +37,7 @@ class NodeTests(unittest.TestCase):
         node.uart = FakeUART()
         node.sequence_number = 0
         node.sensor_values = [0] * node.SENSOR_COUNT
+        node.reading_enabled = True
         node.request_buffer.clear()
 
     def test_environment_variables_configure_node(self):
@@ -117,6 +118,38 @@ class NodeTests(unittest.TestCase):
         )
         self.assertEqual(service_uart.call_count, node.SENSOR_COUNT)
 
+    def test_stopped_loop_services_uart_without_reading_sensors(self):
+        board_a = Mock()
+        board_b = Mock()
+        node.touch_inputs = (board_a, board_b)
+        node.reading_enabled = False
+
+        with patch.object(node, "service_uart") as service_uart:
+            node.handle_loop()
+
+        board_a.filtered_data.assert_not_called()
+        board_a.baseline_data.assert_not_called()
+        board_b.filtered_data.assert_not_called()
+        board_b.baseline_data.assert_not_called()
+        service_uart.assert_called_once_with()
+
+    def test_stop_during_loop_prevents_reading_remaining_sensors(self):
+        board_a = Mock()
+        board_a.filtered_data.return_value = 100
+        board_a.baseline_data.return_value = 100
+        board_b = Mock()
+        node.touch_inputs = (board_a, board_b)
+
+        def stop_reading():
+            node.reading_enabled = False
+
+        with patch.object(node, "service_uart", side_effect=stop_reading):
+            node.handle_loop()
+
+        board_a.filtered_data.assert_called_once_with(pin=0)
+        board_a.baseline_data.assert_called_once_with(pin=0)
+        board_b.filtered_data.assert_not_called()
+
     def test_send_state_frame_and_sequence_wrap(self):
         node.sequence_number = 255
         node.sensor_values[0] = 15
@@ -135,6 +168,109 @@ class NodeTests(unittest.TestCase):
         self.assertEqual(frame[-1], node.EOF_MARKER)
         self.assertEqual(node.sequence_number, 0)
         self.assertFalse(node.rs485_direction.value)
+
+    def test_stop_request_clears_values_and_acknowledges(self):
+        node.sensor_values[:] = [12] * node.SENSOR_COUNT
+        request = bytes(
+            (
+                node.SOF,
+                node.STOP_READING_COMMAND,
+                node.BOARD_ID,
+                node.crc8((node.STOP_READING_COMMAND, node.BOARD_ID)),
+            )
+        )
+
+        with patch.object(node.time, "sleep"):
+            for value in request:
+                node.handle_request_byte(value)
+
+        self.assertFalse(node.reading_enabled)
+        self.assertEqual(node.sensor_values, [0] * node.SENSOR_COUNT)
+        frame = node.uart.writes[-1]
+        body = frame[1:-2]
+        self.assertEqual(
+            body,
+            bytes(
+                (
+                    node.ACK_COMMAND,
+                    node.STOP_READING_COMMAND,
+                    node.BOARD_ID,
+                    node.ACK_SUCCESS,
+                )
+            ),
+        )
+        self.assertEqual(frame[-2], node.crc8(body))
+        self.assertEqual(frame[-1], node.EOF_MARKER)
+
+        poll_request = bytes(
+            (
+                node.SOF,
+                node.POLL_COMMAND,
+                node.BOARD_ID,
+                node.crc8((node.POLL_COMMAND, node.BOARD_ID)),
+            )
+        )
+        with patch.object(node.time, "sleep"):
+            for value in poll_request:
+                node.handle_request_byte(value)
+
+        state_frame = node.uart.writes[-1]
+        self.assertEqual(
+            state_frame[5:-2],
+            bytes(node.PAYLOAD_SIZE),
+        )
+
+    def test_reset_request_resets_both_sensors_and_resumes_reading(self):
+        board_a = Mock()
+        board_b = Mock()
+        node.touch_inputs = (board_a, board_b)
+        node.reading_enabled = False
+        node.sensor_values[:] = [12] * node.SENSOR_COUNT
+        request = bytes(
+            (
+                node.SOF,
+                node.RESET_BASELINE_COMMAND,
+                node.BOARD_ID,
+                node.crc8((node.RESET_BASELINE_COMMAND, node.BOARD_ID)),
+            )
+        )
+
+        with patch.object(node.time, "sleep"):
+            for value in request:
+                node.handle_request_byte(value)
+
+        board_a.reset.assert_called_once_with()
+        board_b.reset.assert_called_once_with()
+        self.assertTrue(node.reading_enabled)
+        self.assertEqual(node.sensor_values, [0] * node.SENSOR_COUNT)
+        self.assertEqual(
+            node.uart.writes[-1][4],
+            node.ACK_SUCCESS,
+        )
+
+    def test_reset_failure_is_acknowledged_and_keeps_reading_stopped(self):
+        board_a = Mock()
+        board_a.reset.side_effect = RuntimeError("sensor not responding")
+        board_b = Mock()
+        node.touch_inputs = (board_a, board_b)
+        node.reading_enabled = False
+        request = bytes(
+            (
+                node.SOF,
+                node.RESET_BASELINE_COMMAND,
+                node.BOARD_ID,
+                node.crc8((node.RESET_BASELINE_COMMAND, node.BOARD_ID)),
+            )
+        )
+
+        with patch.object(node.time, "sleep"), patch("builtins.print"):
+            for value in request:
+                node.handle_request_byte(value)
+
+        board_a.reset.assert_called_once_with()
+        board_b.reset.assert_called_once_with()
+        self.assertFalse(node.reading_enabled)
+        self.assertEqual(node.uart.writes[-1][4], node.ACK_FAILURE)
 
     def test_request_parser_handles_partial_invalid_and_other_board_requests(self):
         other_request = bytes(
