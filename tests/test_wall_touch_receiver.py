@@ -44,6 +44,13 @@ def state_frame(
     return bytes((receiver.SOF,)) + body + bytes((checksum, end))
 
 
+def ack_frame(command, board_id, status=receiver.ACK_SUCCESS, checksum=None):
+    body = bytes((receiver.ACK_COMMAND, command, board_id, status))
+    if checksum is None:
+        checksum = receiver.crc8(body)
+    return bytes((receiver.SOF,)) + body + bytes((checksum, receiver.EOF_MARKER))
+
+
 class ReceiverTests(unittest.TestCase):
     def test_parser_uses_environment_defaults_and_cli_overrides(self):
         config = {
@@ -86,6 +93,57 @@ class ReceiverTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             receiver.build_parser().parse_args(["--send-osc", "sometimes"])
 
+    def test_parser_accepts_control_command_targets(self):
+        args = receiver.build_parser().parse_args(
+            [
+                "--command",
+                "stop",
+                "--board-id",
+                "2",
+                "--board-id",
+                "3",
+            ]
+        )
+        self.assertEqual(args.command, "stop")
+        self.assertEqual(args.board_ids, [2, 3])
+        self.assertFalse(args.all_boards)
+
+        args = receiver.build_parser().parse_args(
+            ["--command", "reset", "--all-boards"]
+        )
+        self.assertEqual(args.command, "reset")
+        self.assertTrue(args.all_boards)
+
+    def test_main_sends_control_command_instead_of_starting_poll_loop(self):
+        with (
+            patch.object(receiver, "load_dotenv"),
+            patch.object(receiver, "run_control_command", return_value=True) as run_command,
+            patch.object(receiver, "run") as run,
+            patch(
+                "sys.argv",
+                [
+                    "wall_touch_receiver.py",
+                    "--port",
+                    "/dev/ttyUSB0",
+                    "--command",
+                    "stop",
+                    "--board-id",
+                    "4",
+                    "--board-id",
+                    "5",
+                ],
+            ),
+        ):
+            receiver.main()
+
+        run_command.assert_called_once_with(
+            "/dev/ttyUSB0",
+            receiver.STOP_READING_COMMAND,
+            [4, 5],
+            0.25,
+        )
+        run.assert_not_called()
+
     def test_run_polls_every_board_without_sending_osc_when_disabled(self):
         osc_client = Mock()
         osc_client.__enter__ = Mock(return_value=osc_client)
@@ -120,13 +178,84 @@ class ReceiverTests(unittest.TestCase):
             bytes((receiver.SOF, receiver.POLL_COMMAND, 5, receiver.crc8((1, 5)))),
         )
 
+    def test_pack_command_request_and_rejects_invalid_target_or_command(self):
+        self.assertEqual(
+            receiver.pack_command_request(receiver.RESET_BASELINE_COMMAND, 5),
+            bytes(
+                (
+                    receiver.SOF,
+                    receiver.RESET_BASELINE_COMMAND,
+                    5,
+                    receiver.crc8((receiver.RESET_BASELINE_COMMAND, 5)),
+                )
+            ),
+        )
+        with self.assertRaises(ValueError):
+            receiver.pack_command_request(receiver.POLL_COMMAND, 5)
+        with self.assertRaises(ValueError):
+            receiver.pack_command_request(receiver.STOP_READING_COMMAND, 24)
+
+    def test_reads_matching_ack_after_noise_and_wrong_board(self):
+        command = receiver.STOP_READING_COMMAND
+        port = FakeSerial(
+            b"\x00"
+            + ack_frame(command, 4)
+            + ack_frame(command, 3, checksum=0)
+            + ack_frame(command, 3)
+        )
+
+        self.assertTrue(receiver.read_command_ack(port, 3, command, 0.1))
+
+    def test_reads_command_failure_ack(self):
+        port = FakeSerial(
+            ack_frame(
+                receiver.RESET_BASELINE_COMMAND,
+                3,
+                receiver.ACK_FAILURE,
+            )
+        )
+
+        self.assertFalse(
+            receiver.read_command_ack(
+                port,
+                3,
+                receiver.RESET_BASELINE_COMMAND,
+                0.1,
+            )
+        )
+
+    def test_send_board_command_writes_and_waits_for_ack(self):
+        command = receiver.RESET_BASELINE_COMMAND
+        port = FakeSerial(ack_frame(command, 2))
+
+        self.assertTrue(receiver.send_board_command(port, 2, command, 0.1))
+        self.assertEqual(
+            port.writes,
+            [receiver.pack_command_request(command, 2)],
+        )
+
+    def test_send_board_command_raises_when_acknowledgement_times_out(self):
+        port = FakeSerial()
+
+        with self.assertRaises(TimeoutError):
+            receiver.send_board_command(
+                port,
+                2,
+                receiver.STOP_READING_COMMAND,
+                0,
+            )
+
     def test_expected_counts_and_global_offsets(self):
         self.assertEqual(receiver.expected_sensor_count(0), 24)
         self.assertEqual(receiver.expected_sensor_count(22), 24)
-        self.assertEqual(receiver.expected_sensor_count(23), 16)
+        self.assertEqual(receiver.expected_sensor_count(5), 8)
         self.assertEqual(receiver.first_global_sensor(0), 0)
-        self.assertEqual(receiver.first_global_sensor(22), 528)
-        self.assertEqual(receiver.first_global_sensor(23), 552)
+        self.assertEqual(receiver.first_global_sensor(4), 96)
+        self.assertEqual(receiver.first_global_sensor(5), 120)
+        self.assertEqual(receiver.first_global_sensor(6), 128)
+        self.assertEqual(receiver.first_global_sensor(22), 512)
+        self.assertEqual(receiver.first_global_sensor(23), 536)
+        self.assertEqual(receiver.TOTAL_SENSOR_COUNT, 560)
         with self.assertRaises(ValueError):
             receiver.expected_sensor_count(24)
 
@@ -148,12 +277,12 @@ class ReceiverTests(unittest.TestCase):
         )
 
     def test_reads_response_for_short_board(self):
-        payload = bytes((0xF1,)) * 8
-        port = FakeSerial(state_frame(23, 4, payload))
+        payload = bytes((0xF1,)) * 4
+        port = FakeSerial(state_frame(5, 4, payload))
 
         self.assertEqual(
-            receiver.read_state_response(port, 23, 0.1),
-            (4, [1, 15] * 8),
+            receiver.read_state_response(port, 5, 0.1),
+            (4, [1, 15] * 4),
         )
 
     def test_rejects_wrong_board_and_bad_terminator(self):
@@ -180,19 +309,20 @@ class ReceiverTests(unittest.TestCase):
     def test_wall_state_initializes_board_and_reports_only_changes(self):
         wall = receiver.WallState()
         self.assertEqual(
-            wall.update_board(23, [0] * 16),
-            [(index, 0) for index in range(552, 568)],
+            wall.update_board(5, [0] * 8),
+            [(index, 0) for index in range(120, 128)],
         )
-        self.assertEqual(wall.update_board(23, [0] * 16), [])
+        self.assertEqual(wall.update_board(5, [0] * 8), [])
 
         local_values = [0] * 24
         local_values[0] = 12
         changes = wall.update_board(22, local_values)
-        self.assertEqual(changes[0], (528, 12))
-        self.assertEqual(changes[1:], [(index, 0) for index in range(529, 552)])
-        self.assertEqual(wall.states[528], 12)
+        self.assertEqual(changes[0], (512, 12))
+        self.assertEqual(changes[1:], [(index, 0) for index in range(513, 536)])
+        self.assertEqual(wall.states[512], 12)
+        wall.update_board(23, [0] * 24)
         with self.assertRaises(ValueError):
-            wall.update_board(23, [0] * 24)
+            wall.update_board(24, [0] * 24)
 
     def test_wall_state_rejects_out_of_range_normalized_values(self):
         wall = receiver.WallState()

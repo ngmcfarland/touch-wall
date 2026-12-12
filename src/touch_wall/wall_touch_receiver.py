@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Poll touch nodes, maintain the 568-sensor wall state, and publish OSC deltas.
+"""Poll touch nodes, maintain the wall state, and publish OSC deltas.
 
 Install dependencies with:
     uv sync
@@ -19,18 +19,32 @@ from dotenv import load_dotenv
 from pythonosc.udp_client import SimpleUDPClient
 
 
-BOARD_COUNT: int = 24
+BOARD_COUNT: int = int(os.getenv("TOUCH_WALL_BOARD_COUNT", "24"))
 SENSORS_PER_BOARD: int = 24
-FINAL_BOARD_SENSOR_COUNT: int = 16
-SHORT_BOARD_ID: int = 23
-TOTAL_SENSOR_COUNT: int = (BOARD_COUNT - 1) * SENSORS_PER_BOARD + FINAL_BOARD_SENSOR_COUNT
 
 UART_BAUDRATE: int = 115200
 SOF: int = 0xA5
 EOF_MARKER: int = 0x5A
 POLL_COMMAND: int = 0x01
+RESET_BASELINE_COMMAND: int = 0x02
+STOP_READING_COMMAND: int = 0x03
 STATE_COMMAND: int = 0x81
+ACK_COMMAND: int = 0x82
+ACK_SUCCESS: int = 0x00
+ACK_FAILURE: int = 0x01
 NORMALIZED_VALUE_MAX: int = 15
+CONTROL_COMMANDS: dict[str, int] = {
+    "reset": RESET_BASELINE_COMMAND,
+    "stop": STOP_READING_COMMAND,
+}
+
+SENSOR_COUNTS: list[int] = [
+    24, 24, 24, 24, 24, 8, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24,
+]
+TOTAL_SENSOR_COUNT: int = sum(SENSOR_COUNTS[:BOARD_COUNT])
 
 
 def crc8(data: Iterable[int]) -> int:
@@ -50,18 +64,29 @@ def expected_sensor_count(board_id: int) -> int:
     """Return the number of sensor channels mounted on a board."""
     if not 0 <= board_id < BOARD_COUNT:
         raise ValueError("board_id must be between 0 and 23")
-    return FINAL_BOARD_SENSOR_COUNT if board_id == SHORT_BOARD_ID else SENSORS_PER_BOARD
+    return SENSOR_COUNTS[board_id]
 
 
 def first_global_sensor(board_id: int) -> int:
     """Map a board-local sensor index to its index in the full wall array."""
-    offset: int = FINAL_BOARD_SENSOR_COUNT - SENSORS_PER_BOARD
-    return board_id * SENSORS_PER_BOARD + (offset if board_id > SHORT_BOARD_ID else 0)
+    if not 0 <= board_id < BOARD_COUNT:
+        raise ValueError("board_id must be between 0 and 23")
+    return sum(SENSOR_COUNTS[:board_id])
 
 
 def pack_poll_request(board_id: int) -> bytes:
     """Create the 4-byte poll request understood by the wall touch nodes."""
     body: bytes = bytes((POLL_COMMAND, board_id))
+    return bytes((SOF,)) + body + bytes((crc8(body),))
+
+
+def pack_command_request(command: int, board_id: int) -> bytes:
+    """Create a 4-byte addressed control request."""
+    if command not in (RESET_BASELINE_COMMAND, STOP_READING_COMMAND):
+        raise ValueError("unsupported control command")
+    if not 0 <= board_id < BOARD_COUNT:
+        raise ValueError("board_id must be between 0 and 23")
+    body: bytes = bytes((command, board_id))
     return bytes((SOF,)) + body + bytes((crc8(body),))
 
 
@@ -119,6 +144,48 @@ def read_state_response(
     return None
 
 
+def read_command_ack(
+    port: serial.Serial,
+    expected_board_id: int,
+    expected_command: int,
+    timeout: float,
+) -> Optional[bool]:
+    """Read an acknowledgement for one addressed command, or return None on timeout."""
+    buffer: bytearray = bytearray()
+    deadline: float = time.monotonic() + timeout
+
+    while time.monotonic() < deadline:
+        byte = port.read(1)
+        if not byte:
+            continue
+        buffer.extend(byte)
+
+        while buffer:
+            if buffer[0] != SOF:
+                del buffer[0]
+                continue
+            if len(buffer) < 7:
+                break
+
+            frame = bytes(buffer[:7])
+            body = frame[1:-2]
+            valid = (
+                frame[1] == ACK_COMMAND
+                and frame[2] == expected_command
+                and frame[3] == expected_board_id
+                and frame[-2] == crc8(body)
+                and frame[-1] == EOF_MARKER
+            )
+            if not valid:
+                del buffer[0]
+                continue
+
+            del buffer[:7]
+            return frame[4] == ACK_SUCCESS
+
+    return None
+
+
 class WallState:
     """Track the latest state and initialization status of every wall sensor."""
 
@@ -169,6 +236,31 @@ def poll_board(
             f"Serial write incomplete for board {board_id} ({written} of {len(request)} bytes)"
         )
     return read_state_response(port, board_id, response_timeout)
+
+
+def send_board_command(
+    port: serial.Serial,
+    board_id: int,
+    command: int,
+    response_timeout: float,
+) -> bool:
+    """Send an addressed command and return whether the node accepted it."""
+    request: bytes = pack_command_request(command, board_id)
+    written: int = port.write(request)  # type: ignore
+    if written != len(request):
+        raise IOError(
+            f"Serial write incomplete for board {board_id} ({written} of {len(request)} bytes)"
+        )
+
+    acknowledged: Optional[bool] = read_command_ack(
+        port,
+        board_id,
+        command,
+        response_timeout,
+    )
+    if acknowledged is None:
+        raise TimeoutError(f"No command acknowledgement from board {board_id}")
+    return acknowledged
 
 
 def parse_bool(value: str) -> bool:
@@ -233,6 +325,50 @@ def run(
                     print(f"Board {board_id} initialized (sequence {sequence})")
 
 
+def run_control_command(
+    port_name: str,
+    command: int,
+    board_ids: Sequence[int],
+    response_timeout: float,
+) -> bool:
+    """Send a one-shot command to each selected board and report acknowledgements."""
+    if command not in CONTROL_COMMANDS.values():
+        raise ValueError("unsupported control command")
+    succeeded = True
+    command_name = next(
+        name for name, value in CONTROL_COMMANDS.items() if value == command
+    )
+    with serial.Serial(
+        port=port_name,
+        baudrate=UART_BAUDRATE,
+        timeout=0.01,
+        write_timeout=1,
+    ) as port:
+        for board_id in board_ids:
+            try:
+                acknowledged = send_board_command(
+                    port,
+                    board_id,
+                    command,
+                    response_timeout,
+                )
+            except TimeoutError as error:
+                print(str(error), file=sys.stderr)
+                succeeded = False
+                continue
+
+            if acknowledged:
+                print(f"Board {board_id} acknowledged {command_name}")
+            else:
+                print(
+                    f"Board {board_id} rejected {command_name}",
+                    file=sys.stderr,
+                )
+                succeeded = False
+
+    return succeeded
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the command-line parser, using environment variables as defaults."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -267,6 +403,23 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="BOOL",
         help="Send OSC messages (true/false; default: true)",
     )
+    parser.add_argument(
+        "--command",
+        choices=tuple(CONTROL_COMMANDS),
+        help="Send a one-shot board command instead of starting the polling loop",
+    )
+    parser.add_argument(
+        "--board-id",
+        type=int,
+        action="append",
+        dest="board_ids",
+        help="Board to command; may be supplied more than once",
+    )
+    parser.add_argument(
+        "--all-boards",
+        action="store_true",
+        help="Send the selected command to boards 0 through 23",
+    )
     return parser
 
 
@@ -284,6 +437,33 @@ def main() -> None:
         parser.error("osc-port must be between 1 and 65535")
     if args.response_timeout <= 0:
         parser.error("response-timeout must be greater than zero")
+
+    if args.command is None:
+        if args.board_ids is not None or args.all_boards:
+            parser.error("--board-id and --all-boards require --command")
+    else:
+        if args.all_boards and args.board_ids is not None:
+            parser.error("use either --board-id or --all-boards with --command")
+        if not args.all_boards and args.board_ids is None:
+            parser.error("--command requires --board-id or --all-boards")
+        if args.board_ids is not None and any(
+            not 0 <= board_id < BOARD_COUNT for board_id in args.board_ids
+        ):
+            parser.error("board IDs must be between 0 and 23")
+
+        board_ids = (
+            list(range(BOARD_COUNT))
+            if args.all_boards
+            else list(dict.fromkeys(args.board_ids))
+        )
+        if not run_control_command(
+            args.port,
+            CONTROL_COMMANDS[args.command],
+            board_ids,
+            args.response_timeout,
+        ):
+            sys.exit(1)
+        return
 
     run(
         args.port,
