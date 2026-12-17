@@ -114,6 +114,12 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual(args.command, "reset")
         self.assertTrue(args.all_boards)
 
+        args = receiver.build_parser().parse_args(
+            ["--command", "calibrate-start", "--board-id", "5"]
+        )
+        self.assertEqual(args.command, "calibrate-start")
+        self.assertEqual(args.board_ids, [5])
+
     def test_main_sends_control_command_instead_of_starting_poll_loop(self):
         with (
             patch.object(receiver, "load_dotenv"),
@@ -194,6 +200,17 @@ class ReceiverTests(unittest.TestCase):
             receiver.pack_command_request(receiver.POLL_COMMAND, 5)
         with self.assertRaises(ValueError):
             receiver.pack_command_request(receiver.STOP_READING_COMMAND, 24)
+        self.assertEqual(
+            receiver.pack_command_request(receiver.CALIBRATION_START_COMMAND, 5),
+            bytes(
+                (
+                    receiver.SOF,
+                    receiver.CALIBRATION_START_COMMAND,
+                    5,
+                    receiver.crc8((receiver.CALIBRATION_START_COMMAND, 5)),
+                )
+            ),
+        )
 
     def test_reads_matching_ack_after_noise_and_wrong_board(self):
         command = receiver.STOP_READING_COMMAND

@@ -1,5 +1,7 @@
 import importlib
+import json
 import os
+import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -38,6 +40,10 @@ class NodeTests(unittest.TestCase):
         node.sequence_number = 0
         node.sensor_values = [0] * node.SENSOR_COUNT
         node.reading_enabled = True
+        node.calibration_active = False
+        node.filesystem_readonly = False
+        node.max_touch_deltas[:] = [node.MAX_TOUCH_DELTA] * node.SENSOR_COUNT
+        node.calibration_max_deltas[:] = [0] * node.SENSOR_COUNT
         node.request_buffer.clear()
 
     def test_environment_variables_configure_node(self):
@@ -65,6 +71,43 @@ class NodeTests(unittest.TestCase):
         self.assertEqual(node.normalize_raw_value(baseline - 30, baseline), 8)
         self.assertEqual(node.normalize_raw_value(baseline - 60, baseline), 15)
         self.assertEqual(node.normalize_raw_value(baseline - 100, baseline), 15)
+
+    def test_normalize_raw_value_uses_per_sensor_threshold(self):
+        self.assertEqual(node.normalize_raw_value(70, 100, 30), 15)
+        self.assertEqual(node.normalize_raw_value(70, 100, 60), 8)
+
+    def test_touch_deltas_load_and_save_per_sensor_values(self):
+        values = [index + 1 for index in range(node.SENSOR_COUNT)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "touch_calibration.json")
+            node.save_touch_deltas(values, path)
+
+            with open(path, "r") as calibration_file:
+                self.assertEqual(
+                    json.load(calibration_file),
+                    {"max_touch_deltas": values},
+                )
+            self.assertEqual(node.load_touch_deltas(path), values)
+
+    def test_invalid_touch_calibration_falls_back_to_settings_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "touch_calibration.json")
+            with open(path, "w") as calibration_file:
+                json.dump({"max_touch_deltas": [0]}, calibration_file)
+
+            with patch("builtins.print"):
+                self.assertEqual(
+                    node.load_touch_deltas(path),
+                    [node.MAX_TOUCH_DELTA] * node.SENSOR_COUNT,
+                )
+
+            with open(path, "w") as calibration_file:
+                calibration_file.write("{")
+            with patch("builtins.print"):
+                self.assertEqual(
+                    node.load_touch_deltas(path),
+                    [node.MAX_TOUCH_DELTA] * node.SENSOR_COUNT,
+                )
 
     def test_crc_and_sensor_value_packing(self):
         self.assertEqual(node.crc8(b"123456789"), 0xF4)
@@ -270,6 +313,110 @@ class NodeTests(unittest.TestCase):
         board_a.reset.assert_called_once_with()
         board_b.reset.assert_called_once_with()
         self.assertFalse(node.reading_enabled)
+        self.assertEqual(node.uart.writes[-1][4], node.ACK_FAILURE)
+
+    def test_calibration_requires_neutral_state_and_saves_touched_deltas(self):
+        board_a = Mock()
+        board_b = Mock()
+        board_a.touched.return_value = 0
+        board_b.touched.return_value = 0
+        board_a.baseline_data.return_value = 100
+        board_b.baseline_data.return_value = 100
+        board_a.filtered_data.side_effect = lambda pin: 100 - pin - 10
+        board_b.filtered_data.side_effect = lambda pin: 100 - pin - 20
+        node.touch_inputs = (board_a, board_b)
+
+        with patch.object(node.time, "sleep"):
+            for value in bytes(
+                (
+                    node.SOF,
+                    node.CALIBRATION_START_COMMAND,
+                    node.BOARD_ID,
+                    node.crc8((node.CALIBRATION_START_COMMAND, node.BOARD_ID)),
+                )
+            ):
+                node.handle_request_byte(value)
+
+        self.assertTrue(node.calibration_active)
+        board_a.touched.return_value = (1 << 12) - 1
+        board_b.touched.return_value = (1 << 12) - 1
+        with patch.object(node, "service_uart"):
+            node.handle_loop()
+        board_a.filtered_data.side_effect = lambda pin: 100 - pin - 1
+        board_b.filtered_data.side_effect = lambda pin: 100 - pin - 2
+        with patch.object(node, "service_uart"):
+            node.handle_loop()
+        measured_deltas = list(range(10, 22)) + list(range(20, 32))
+        self.assertEqual(node.calibration_max_deltas, measured_deltas)
+
+        with patch.object(node, "save_touch_deltas") as save, patch.object(
+            node.time, "sleep"
+        ):
+            for value in bytes(
+                (
+                    node.SOF,
+                    node.CALIBRATION_SAVE_COMMAND,
+                    node.BOARD_ID,
+                    node.crc8((node.CALIBRATION_SAVE_COMMAND, node.BOARD_ID)),
+                )
+            ):
+                node.handle_request_byte(value)
+
+        save.assert_called_once_with(measured_deltas)
+        self.assertEqual(node.max_touch_deltas, measured_deltas)
+        self.assertFalse(node.calibration_active)
+        self.assertEqual(node.uart.writes[-1][4], node.ACK_SUCCESS)
+
+    def test_calibration_save_rejects_spots_that_were_never_touched(self):
+        node.calibration_active = True
+        node.calibration_max_deltas[:] = [10] * (node.SENSOR_COUNT - 1) + [0]
+        request = bytes(
+            (
+                node.SOF,
+                node.CALIBRATION_SAVE_COMMAND,
+                node.BOARD_ID,
+                node.crc8((node.CALIBRATION_SAVE_COMMAND, node.BOARD_ID)),
+            )
+        )
+
+        with patch.object(node, "save_touch_deltas") as save, patch.object(
+            node.time, "sleep"
+        ), patch("builtins.print"):
+            for value in request:
+                node.handle_request_byte(value)
+
+        save.assert_not_called()
+        self.assertTrue(node.calibration_active)
+        self.assertEqual(node.uart.writes[-1][4], node.ACK_FAILURE)
+
+    def test_calibration_start_rejects_non_neutral_or_readonly_state(self):
+        request = bytes(
+            (
+                node.SOF,
+                node.CALIBRATION_START_COMMAND,
+                node.BOARD_ID,
+                node.crc8((node.CALIBRATION_START_COMMAND, node.BOARD_ID)),
+            )
+        )
+        board_a = Mock()
+        board_b = Mock()
+        board_a.touched.return_value = 1
+        board_b.touched.return_value = 0
+        node.touch_inputs = (board_a, board_b)
+
+        with patch.object(node.time, "sleep"):
+            for value in request:
+                node.handle_request_byte(value)
+        self.assertFalse(node.calibration_active)
+        self.assertEqual(node.uart.writes[-1][4], node.ACK_FAILURE)
+
+        board_a.touched.return_value = 0
+        node.filesystem_readonly = True
+        with patch.object(node.time, "sleep"):
+            for value in request:
+                node.handle_request_byte(value)
+        board_a.touched.assert_called_once()
+        self.assertFalse(node.calibration_active)
         self.assertEqual(node.uart.writes[-1][4], node.ACK_FAILURE)
 
     def test_request_parser_handles_partial_invalid_and_other_board_requests(self):

@@ -59,6 +59,20 @@ reset succeeds. Each node acknowledges a command with its board ID and a
 success/failure status. The receiver reports missing acknowledgements or
 failures and exits with a non-zero status if any target fails.
 
+To calibrate one node, first stop the normal receiver so it releases the serial
+port. Start calibration while none of that node's spots are touched, touch each
+spot at least once, then save:
+
+```sh
+uv run python src/touch_wall/wall_touch_receiver.py --command calibrate-start --board-id 0
+uv run python src/touch_wall/wall_touch_receiver.py --command calibrate-save --board-id 0
+```
+
+The node records the largest touched delta separately for each spot and saves
+the values in `touch_calibration.json`. Saving fails unless every configured
+spot was touched and the node filesystem is writable. Until a calibration is
+saved, each spot uses the `MAX_TOUCH_DELTA` settings value.
+
 ## Configuring the CircuitPython node
 
 The node reads `BOARD_ID`, `SENSOR_COUNT`, and `MAX_TOUCH_DELTA` from the
@@ -79,6 +93,13 @@ MPR121_CONFIG2 = "0x3A"
 
 These are the defaults, so only settings that need to differ must be added.
 The receiver continues to read its settings from the computer's `.env` file.
+
+GP15 selects which side can write the CircuitPython filesystem at startup. It
+uses an internal pull-down: leave GP15 grounded/low for the node to write its
+calibration file; connect GP15 to 3.3V/high while connecting the board to a
+computer to make the filesystem read-only to CircuitPython (and writable from
+the computer). The pin is sampled only during startup, so change it before
+powering or resetting the board.
 
 The node's hardware modules are imported inside `main()`, so its reusable logic
 can be imported by desktop tests. On the board, deploy `wall_touch_node.py` as
