@@ -28,6 +28,8 @@ EOF_MARKER: int = 0x5A
 POLL_COMMAND: int = 0x01
 RESET_BASELINE_COMMAND: int = 0x02
 STOP_READING_COMMAND: int = 0x03
+CALIBRATION_START_COMMAND: int = 0x04
+CALIBRATION_SAVE_COMMAND: int = 0x05
 STATE_COMMAND: int = 0x81
 ACK_COMMAND: int = 0x82
 ACK_SUCCESS: int = 0x00
@@ -36,6 +38,8 @@ NORMALIZED_VALUE_MAX: int = 15
 CONTROL_COMMANDS: dict[str, int] = {
     "reset": RESET_BASELINE_COMMAND,
     "stop": STOP_READING_COMMAND,
+    "calibrate-start": CALIBRATION_START_COMMAND,
+    "calibrate-save": CALIBRATION_SAVE_COMMAND,
 }
 
 SENSOR_COUNTS: list[int] = [
@@ -82,7 +86,7 @@ def pack_poll_request(board_id: int) -> bytes:
 
 def pack_command_request(command: int, board_id: int) -> bytes:
     """Create a 4-byte addressed control request."""
-    if command not in (RESET_BASELINE_COMMAND, STOP_READING_COMMAND):
+    if command not in CONTROL_COMMANDS.values():
         raise ValueError("unsupported control command")
     if not 0 <= board_id < BOARD_COUNT:
         raise ValueError("board_id must be between 0 and 23")
